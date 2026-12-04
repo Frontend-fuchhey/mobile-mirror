@@ -3,7 +3,7 @@
 **Low-latency Android and iOS screen mirroring and zero-re-encoding MP4 recording for Windows, macOS, and Linux — built for developers, educators, and content creators.**
 
 [![Release](https://img.shields.io/github/v/release/Frontend-fuchhey/mobile-mirror?style=flat-square)](https://github.com/Frontend-fuchhey/mobile-mirror/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/client-Rust%20%2B%20SDL3%20%2B%20FFmpeg-orange.svg?style=flat-square)](client/Cargo.toml)
 [![Java](https://img.shields.io/badge/android%20server-Java%20DEX-red.svg?style=flat-square)](server/)
 
@@ -31,7 +31,7 @@ Most phone mirroring workflows force a trade-off between platform lock-in, re-en
 > **Honest Trade-offs & Current Limitations**
 > - **View & record, not remote control:** Unlike `scrcpy`, Mobile Mirror focuses on clean display mirroring, audio capture, and recording rather than forwarding desktop mouse/keyboard input back to the phone.
 > - **iOS USB on Windows:** Direct iOS USB mirroring uses `nusb` and requires an accessible WinUSB driver and accepting **Trust This Computer** on the device. Wireless AirPlay works without extra USB drivers.
-> - **Unsigned macOS builds:** Release `.dmg` builds are ad-hoc signed; first launch requires running the bundled `First Time Open (Bypass Gatekeeper).command`.
+> - **Unsigned builds:** Release builds are not signed by a trusted certificate. macOS `.dmg` builds are ad-hoc signed and not notarized, so each new download needs a one-time approval (see Install). Windows installers may show a SmartScreen warning until code signing is in place.
 
 ---
 
@@ -51,6 +51,8 @@ Most phone mirroring workflows force a trade-off between platform lock-in, re-en
 winget install Frontend-fuchhey.MobileMirror
 ```
 
+> **Windows note:** The installer is not yet signed with a trusted certificate. If Windows SmartScreen shows "Windows protected your PC", click **More info → Run anyway**. We plan to apply for free code signing through SignPath Foundation; see the [code signing policy](CODE_SIGNING_POLICY.md).
+
 **macOS & Linux:**
 
 Download the latest artifact from [GitHub Releases](https://github.com/Frontend-fuchhey/mobile-mirror/releases):
@@ -64,7 +66,14 @@ tar -xzf MobileMirror-Linux-x86_64.tar.gz
 ./MobileMirror-Linux-x86_64/install.sh
 ```
 
-On macOS, open `MobileMirror-macOS.dmg`, drag **Mobile Mirror.app** to Applications, and run `First Time Open (Bypass Gatekeeper).command` once.
+**macOS:** Use the DMG that matches your Mac. In the Apple menu, open **About This Mac**. If it shows **Chip: Apple M…**, download `MobileMirror-macOS.dmg`. If it shows an **Intel** processor, download `MobileMirror-macOS-Intel.dmg`.
+
+1. Open the DMG and drag **Mobile Mirror.app** into Applications.
+2. Open the app once. macOS blocks it, so click **Done**.
+3. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** next to Mobile Mirror. Then click **Open**.
+4. If macOS says the app is "damaged", run `xattr -dr com.apple.quarantine "/Applications/Mobile Mirror.app"` in Terminal, then open the app again.
+
+The app is not notarized by Apple (that requires a paid Apple Developer membership), so this one-time approval is needed for each new download. The DMG also contains `READ ME FIRST.txt` with these steps.
 
 ### Minimal Working Usage
 
@@ -101,7 +110,7 @@ iOS (LAN / AirPlay) ──► rust-airplay (RTSP + FairPlay + AES-128-CTR)     �
 - **Rust Desktop Client (`client/`):** Native binary with an SDL3 UI dashboard (`Home`, `Recordings`, `Settings`), live quality presets (`Auto` 24 Mbps, `HD` 720p 16 Mbps, `FHD` 36 Mbps), thumbnail browser, and dynamic FFI loading for SDL3 and FFmpeg.
 - **Dual-Path Pipeline (`splitter.rs`):** Duplicates incoming H.264 packets in memory—one path feeds the low-delay hardware decoder for live rendering, and the other writes Annex-B/AVCC samples directly into an `.mp4` container with zero re-encoding.
 - **Live Control Channel:** Toggle the phone's voice-isolated microphone (`M`) or force an immediate IDR keyframe (`K`) over the active TCP control channel without restarting the stream.
-- **Verifiable Releases:** Official installers for Windows, macOS, and Linux are built via GitHub Actions with published `SHA256SUMS.txt` checksums.
+- **Verifiable Releases:** Official installers for Windows, macOS, and Linux are built via GitHub Actions with published `SHA256SUMS.txt` checksums. Windows code signing through SignPath Foundation is being set up (see [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)).
 
 ---
 
@@ -154,6 +163,17 @@ When launching `server.jar` manually via `adb shell CLASSPATH=/data/local/tmp/se
 
 ---
 
+## Trust, Privacy & Licensing
+
+- [Code signing policy](CODE_SIGNING_POLICY.md)
+- [Privacy](PRIVACY.md)
+- [Security policy](SECURITY.md)
+- [Contributing and review rules](CONTRIBUTING.md)
+- [Third-party notices](THIRD_PARTY_NOTICES.md)
+- [Changelog](CHANGELOG.md)
+
+---
+
 ## Roadmap
 
 - [ ] **Wireless ADB mirroring** over local Wi-Fi (Android 11+ wireless debugging pairing)
@@ -198,4 +218,6 @@ Pull requests, bug reports, and platform testing feedback are welcome. Open an i
 
 ### License
 
-Distributed under the **[MIT License](LICENSE)**. Copyright (c) 2026 Mobile Mirror Contributors.
+Mobile Mirror is free software, licensed under the **[GNU General Public License v3.0 or later](LICENSE)**. Copyright (c) 2026 Mobile Mirror Contributors. The complete source code is in this repository.
+
+Bundled third-party components keep their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Version 1.1.1 was published under the MIT License; that text is kept in [LICENSES/MIT.txt](LICENSES/MIT.txt).
