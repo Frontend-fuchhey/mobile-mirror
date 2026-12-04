@@ -67,6 +67,10 @@ Name: "{app}\recordings"; Permissions: users-modify
 [Files]
 ; Main executable, Android DEX server, bundled ADB, SDL3, and FFmpeg runtime DLLs
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; License texts travel with the installed program (GPL-3.0-or-later and bundled components)
+Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"
