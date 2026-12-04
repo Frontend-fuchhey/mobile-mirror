@@ -360,10 +360,11 @@ jobs:
             dist/MobileMirror-Linux-amd64.deb
 
   publish-release:
-    # build-macos-intel is optional: the release still publishes without its DMG.
+    # The Intel build is not awaited here, because it can take hours.
+    # attach-macos-intel adds its DMG and checksum after that build finishes.
     permissions:
       contents: write
-    needs: [meta, build-windows, build-macos, build-macos-intel, build-linux]
+    needs: [meta, build-windows, build-macos, build-linux]
     if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.meta.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
@@ -449,3 +450,60 @@ jobs:
           identifier: Frontend-fuchhey.MobileMirror
           installers-regex: '\.exe$'
           token: ${{ secrets.WINGET_TOKEN }}
+
+  attach-macos-intel:
+    # Adds the Intel DMG and its checksum to the release after that build finishes.
+    # It runs only when publish-release succeeded, so it never delays the release.
+    permissions:
+      contents: write
+    needs: [meta, build-macos-intel, publish-release]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.build-macos-intel.result == 'success' && needs.publish-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Intel DMG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: MobileMirror-macOS-Intel
+          path: artifacts
+
+      - name: Upload Intel DMG and update SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.meta.outputs.tag }}"
+          REPO="${{ github.repository }}"
+          mkdir -p release-files
+          gh release download "$TAG" --repo "$REPO" --pattern SHA256SUMS.txt --dir release-files --clobber
+          # Drop any earlier line for this DMG, then add its checksum (run in artifacts/ so the name is relative)
+          sed -i '/MobileMirror-macOS-Intel\.dmg$/d' release-files/SHA256SUMS.txt
+          (cd artifacts && sha256sum MobileMirror-macOS-Intel.dmg) >> release-files/SHA256SUMS.txt
+          gh release upload "$TAG" --repo "$REPO" --clobber \
+            artifacts/MobileMirror-macOS-Intel.dmg \
+            release-files/SHA256SUMS.txt
+
+      - name: Add the Intel checksum to the release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.meta.outputs.tag }}"
+          REPO="${{ github.repository }}"
+          gh release view "$TAG" --repo "$REPO" --json body --jq .body > release-notes.md
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          notes_path = pathlib.Path("release-notes.md")
+          notes = notes_path.read_text(encoding="utf-8")
+          sums = pathlib.Path("release-files/SHA256SUMS.txt").read_text(encoding="utf-8")
+          # Replace the contents of the "SHA256 checksums" code block
+          block = re.compile(r"(### SHA256 checksums\s*```\s*)(.*?)(```)", re.S)
+          new_notes, count = block.subn(lambda m: m.group(1) + sums + m.group(3), notes, count=1)
+          if count != 1:
+              print("::warning::No SHA256 checksum block in the release notes; notes left unchanged.")
+              sys.exit(0)
+          notes_path.write_text(new_notes, encoding="utf-8")
+          PY
+          gh release edit "$TAG" --repo "$REPO" --notes-file release-notes.md
