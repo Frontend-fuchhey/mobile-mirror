@@ -40,10 +40,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Java 17 (for Android server.jar)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -52,7 +52,7 @@ jobs:
         run: bash server/build.sh
 
       - name: Upload server.jar artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Android-Server-Jar
           path: server/server.jar
@@ -62,7 +62,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -73,7 +73,7 @@ jobs:
           workspaces: client
 
       - name: Setup Java 17 (for Android server.jar)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -105,7 +105,7 @@ jobs:
         if: env.SIGNPATH_API_TOKEN != ''
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Unsigned-Windows-Installer
           path: dist/MobileMirror-Setup.exe
@@ -126,7 +126,7 @@ jobs:
           output-artifact-directory: dist
 
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MobileMirror-Windows
           path: dist/MobileMirror-Setup.exe
@@ -136,10 +136,10 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Android server.jar
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: Android-Server-Jar
           path: server
@@ -153,7 +153,7 @@ jobs:
           workspaces: client
 
       - name: Cache SDL3 and FFmpeg for macOS 11+
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: dist/macos-deps
           key: macos-deps-${{ runner.arch }}-${{ hashFiles('scripts/build_macos_deps.sh') }}
@@ -173,7 +173,7 @@ jobs:
         run: bash scripts/package_macos.sh "${{ needs.meta.outputs.version }}" dist/MobileMirror-macOS.dmg
 
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MobileMirror-macOS
           path: dist/MobileMirror-macOS.dmg
@@ -183,10 +183,10 @@ jobs:
     runs-on: macos-26-intel
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Android server.jar
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: Android-Server-Jar
           path: server
@@ -200,7 +200,7 @@ jobs:
           workspaces: client
 
       - name: Cache SDL3 and FFmpeg for macOS 11+
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: dist/macos-deps
           key: macos-deps-${{ runner.arch }}-${{ hashFiles('scripts/build_macos_deps.sh') }}
@@ -220,7 +220,7 @@ jobs:
         run: bash scripts/package_macos.sh "${{ needs.meta.outputs.version }}" dist/MobileMirror-macOS-Intel.dmg
 
       - name: Upload macOS Intel DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MobileMirror-macOS-Intel
           path: dist/MobileMirror-macOS-Intel.dmg
@@ -242,10 +242,10 @@ jobs:
           apt-get install -y sudo git curl ca-certificates
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Android server.jar
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: Android-Server-Jar
           path: server
@@ -382,24 +382,49 @@ jobs:
           dpkg-deb --build --root-owner-group "$DEB_ROOT" dist/MobileMirror-Linux-amd64.deb
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MobileMirror-Linux
           path: |
             dist/MobileMirror-Linux-x86_64.tar.gz
             dist/MobileMirror-Linux-amd64.deb
 
+  smoke-linux:
+    # Install the real .deb and start the app, so a package that crashes is never published
+    needs: [build-linux]
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+    container: ${{ matrix.image }}
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Download Linux packages
+        uses: actions/download-artifact@v8
+        with:
+          name: MobileMirror-Linux
+
+      - name: Install and start Mobile Mirror
+        run: |
+          apt-get update
+          apt-get install -y ./MobileMirror-Linux-amd64.deb xvfb xauth
+          code=0
+          SDL_AUDIODRIVER=dummy timeout 20 xvfb-run -a mobile-mirror || code=$?
+          # 124 means it was still running when the timeout stopped it
+          [ "$code" = 124 ] || { echo "Mobile Mirror exited with $code"; exit 1; }
+
   publish-release:
     # The Intel build is not awaited here, because it can take hours.
     # attach-macos-intel adds its DMG and checksum after that build finishes.
     permissions:
       contents: write
-    needs: [meta, build-windows, build-macos, build-linux]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.meta.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' }}
+    needs: [meta, build-windows, build-macos, build-linux, smoke-linux]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.meta.result == 'success' && needs.build-windows.result == 'success' && needs.build-macos.result == 'success' && needs.build-linux.result == 'success' && needs.smoke-linux.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: "MobileMirror-*"
           path: artifacts
@@ -471,8 +496,16 @@ jobs:
               --generate-notes
           fi
 
+      # winget-releaser can only update a package that was already added to winget-pkgs by hand
+      - name: Check that winget lists the package
+        id: winget
+        run: |
+          if curl -sfo /dev/null https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/f/Frontend-fuchhey/MobileMirror/1.1.0/Frontend-fuchhey.MobileMirror.yaml; then
+            echo "listed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Submit updated manifest to Microsoft winget-pkgs
-        if: env.WINGET_TOKEN != ''
+        if: env.WINGET_TOKEN != '' && steps.winget.outputs.listed == 'true'
         # A winget rejection must not stop the Intel DMG from being attached
         continue-on-error: true
         env:
@@ -493,7 +526,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Intel DMG artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: MobileMirror-macOS-Intel
           path: artifacts

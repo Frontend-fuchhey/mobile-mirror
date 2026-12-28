@@ -45,11 +45,9 @@ Most phone mirroring workflows force a trade-off between platform lock-in, re-en
 
 ### Install
 
-**Windows (recommended via winget):**
+**Windows:**
 
-```powershell
-winget install Frontend-fuchhey.MobileMirror
-```
+Download `MobileMirror-Setup.exe` from the [latest release](https://github.com/Frontend-fuchhey/mobile-mirror/releases/latest) and run it.
 
 > **Windows note:** The installer is not yet signed with a trusted certificate. If Windows SmartScreen shows "Windows protected your PC", click **More info → Run anyway**. We plan to apply for free code signing through SignPath Foundation; see the [code signing policy](CODE_SIGNING_POLICY.md).
 
