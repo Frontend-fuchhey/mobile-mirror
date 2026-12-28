@@ -77,12 +77,13 @@ public final class SurfaceEncoder {
         int consecutiveFailures = 0;
 
         while (!stopped.get() && !clientDisconnected.get() && !Thread.currentThread().isInterrupted()) {
-            capture.prepare();
-            Size videoSize = capture.getVideoSize();
-
             MediaCodec codec = null;
             Surface inputSurface = null;
             try {
+                // Inside try: the display can be briefly unavailable while rotating or unfolding.
+                capture.prepare();
+                Size videoSize = capture.getVideoSize();
+
                 Object[] started = configureAndStartEncoderWithFallbacks(videoSize);
                 codec = (MediaCodec) started[0];
                 inputSurface = (Surface) started[1];
@@ -112,12 +113,12 @@ public final class SurfaceEncoder {
                 throw ioErr;
             } catch (Throwable err) {
                 consecutiveFailures++;
-                System.err.println("[MirrorServer] Encoder setup/reconfigure error (attempt " + consecutiveFailures + "/3): " + err.getMessage());
-                if (consecutiveFailures >= 3) {
-                    throw new IOException("Failed to initialize hardware encoder after 3 attempts", err);
+                System.err.println("[MirrorServer] Encoder setup/reconfigure error (attempt " + consecutiveFailures + "/10): " + err.getMessage());
+                if (consecutiveFailures >= 10) {
+                    throw new IOException("Failed to initialize hardware encoder after 10 attempts", err);
                 }
                 try {
-                    Thread.sleep(80);
+                    Thread.sleep(200);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
@@ -258,6 +259,8 @@ public final class SurfaceEncoder {
                 System.err.println("[MirrorServer] Encoder state transition (" + codecErr.getMessage() + "), reconfiguring...");
                 return true;
             }
+
+            streamer.writeHeartbeat();
 
             long now = System.currentTimeMillis();
             if (now - lastCheck >= 300) {

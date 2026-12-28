@@ -127,6 +127,10 @@ pub struct AppSettings {
     pub hw_backend: HwBackendPref,
     pub fullscreen_mirror: bool,
     pub airplay_enabled: bool,
+    /// The user picked a bitrate by hand (persisted), so Auto must not override it.
+    pub bitrate_custom: bool,
+    /// Runtime only: no working GPU decoder, so Auto uses 1920px / 12 Mbps.
+    pub light_decode: bool,
 }
 
 impl Default for AppSettings {
@@ -144,6 +148,8 @@ impl Default for AppSettings {
             hw_backend: HwBackendPref::Auto,
             fullscreen_mirror: true,
             airplay_enabled: true,
+            bitrate_custom: false,
+            light_decode: false,
         }
     }
 }
@@ -151,7 +157,23 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn apply_quality_preset(&mut self, quality: MirrorQuality) {
         self.quality = quality;
-        self.bitrate_mbps = quality.default_bitrate_mbps();
+        self.bitrate_custom = false;
+        self.bitrate_mbps = self.preset_bitrate_mbps();
+    }
+
+    fn preset_bitrate_mbps(&self) -> u32 {
+        if self.light_decode && self.quality == MirrorQuality::Auto {
+            12
+        } else {
+            self.quality.default_bitrate_mbps()
+        }
+    }
+
+    pub fn set_light_decode(&mut self, light: bool) {
+        self.light_decode = light;
+        if !self.bitrate_custom {
+            self.bitrate_mbps = self.preset_bitrate_mbps();
+        }
     }
 
     pub fn cycle_fps(&mut self) {
@@ -164,6 +186,7 @@ impl AppSettings {
     }
 
     pub fn cycle_bitrate(&mut self) {
+        self.bitrate_custom = true;
         self.bitrate_mbps = match self.bitrate_mbps {
             12 => 16,
             16 => 24,
@@ -175,7 +198,11 @@ impl AppSettings {
 
     pub fn to_stream_quality(&self) -> StreamQualityConfig {
         StreamQualityConfig {
-            max_size: self.quality.default_max_size(),
+            max_size: if self.light_decode && self.quality == MirrorQuality::Auto {
+                1920
+            } else {
+                self.quality.default_max_size()
+            },
             bitrate: self.bitrate_mbps.clamp(2, 50) * 1_000_000,
             fps: self.target_fps.clamp(15, 144),
             cbr: self.cbr_mode,
@@ -192,6 +219,7 @@ impl AppSettings {
             return Self::default();
         };
         let mut s = Self::default();
+        let mut saved_custom = None;
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -221,10 +249,14 @@ impl AppSettings {
                     "hw_backend" => s.hw_backend = HwBackendPref::from_opt_str(Some(val)),
                     "fullscreen_mirror" => s.fullscreen_mirror = val.eq_ignore_ascii_case("true"),
                     "airplay_enabled" => s.airplay_enabled = val.eq_ignore_ascii_case("true"),
+                    "bitrate_custom" => saved_custom = Some(val.eq_ignore_ascii_case("true")),
                     _ => {}
                 }
             }
         }
+        // Files from older versions have no flag: a non-preset bitrate was chosen by hand.
+        s.bitrate_custom =
+            saved_custom.unwrap_or(s.bitrate_mbps != s.quality.default_bitrate_mbps());
         s
     }
 
@@ -244,7 +276,8 @@ impl AppSettings {
              always_on_top={}\n\
              hw_backend={}\n\
              fullscreen_mirror={}\n\
-             airplay_enabled={}\n",
+             airplay_enabled={}\n\
+             bitrate_custom={}\n",
             self.quality.label(),
             self.target_fps,
             self.bitrate_mbps,
@@ -257,6 +290,7 @@ impl AppSettings {
             self.hw_backend.cli_value().unwrap_or("auto"),
             self.fullscreen_mirror,
             self.airplay_enabled,
+            self.bitrate_custom,
         );
         let _ = fs::write(path, data);
     }

@@ -260,6 +260,7 @@ impl AirPlayBridge {
         });
         drop(guard);
 
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let session = AirPlaySession {
             rx,
             header: StreamHeader {
@@ -269,8 +270,8 @@ impl AirPlayBridge {
                 framed: true,
             },
             device_name: self.device_name.clone(),
-            control: ControlWriter::noop(),
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            control: ControlWriter::with_stop_flag(Arc::clone(&shutdown_flag)),
+            shutdown_flag,
             runtime_guard: Some(Arc::clone(&self.runtime_guard)),
         };
 

@@ -210,6 +210,10 @@ public final class AudioCapture implements Closeable {
                 totalSamplesProcessed += (FRAME_BYTES / 4); // 1024 stereo frames
 
                 try {
+                    // Raw PCM is what the desktop plays live; the AAC below is for MP4 recording.
+                    if (hasSys || hasMic) {
+                        streamer.writeAudioPacket(mixBuf, 0, FRAME_BYTES, ptsUs);
+                    }
                     encodeAndStreamAac(aacEncoder, aacInfo, mixBuf, FRAME_BYTES, ptsUs, streamer);
                 } catch (IOException e) {
                     break;

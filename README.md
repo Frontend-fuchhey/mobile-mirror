@@ -66,7 +66,7 @@ tar -xzf MobileMirror-Linux-x86_64.tar.gz
 ./MobileMirror-Linux-x86_64/install.sh
 ```
 
-**macOS:** Use the DMG that matches your Mac. In the Apple menu, open **About This Mac**. If it shows **Chip: Apple M…**, download `MobileMirror-macOS.dmg`. If it shows an **Intel** processor, download `MobileMirror-macOS-Intel.dmg`.
+**macOS:** Requires macOS 11 or newer. Use the DMG that matches your Mac. In the Apple menu, open **About This Mac**. If it shows **Chip: Apple M…**, download `MobileMirror-macOS.dmg`. If it shows an **Intel** processor, download `MobileMirror-macOS-Intel.dmg`.
 
 1. Open the DMG and drag **Mobile Mirror.app** into Applications.
 2. Open the app once. macOS blocks it, so click **Done**.
@@ -143,7 +143,8 @@ iOS (LAN / AirPlay) ──► rust-airplay (RTSP + FairPlay + AES-128-CTR)     �
 | `M` | Toggle phone voice-isolated microphone |
 | `F11` | Toggle fullscreen mirror view |
 | `F` | Toggle compact window vs. dashboard mirror view |
-| `Q` / `Esc` | Exit fullscreen or quit Mobile Mirror |
+| `Esc` | Exit fullscreen or go back to Home |
+| `Ctrl+Q` / `Cmd+Q` (`Cmd+W` on macOS) | Quit Mobile Mirror |
 
 ### Android Server Options (`com.mirror.Server`)
 

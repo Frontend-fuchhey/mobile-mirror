@@ -121,6 +121,7 @@ public final class ScreenCapture implements AutoCloseable {
                 return false;
             }
             return current.getRotation() != displayInfo.getRotation()
+                    || current.getLayerStack() != displayInfo.getLayerStack()
                     || !current.getSize().equals(displayInfo.getSize());
         } catch (Throwable ignored) {
             return false;

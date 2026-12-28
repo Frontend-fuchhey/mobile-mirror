@@ -6,6 +6,7 @@
 #
 # Used by the release workflow for both the Apple silicon and the Intel DMG.
 set -euo pipefail
+shopt -s extglob
 
 VER="${1:?usage: package_macos.sh <version> <output.dmg>}"
 DMG_OUT="${2:?usage: package_macos.sh <version> <output.dmg>}"
@@ -22,19 +23,22 @@ if command -v adb >/dev/null 2>&1; then
   chmod +x "$APP/Contents/Resources/platform-tools/adb"
 fi
 
-# Bundle SDL3 and FFmpeg dylibs
-SDL3_PREFIX="$(brew --prefix sdl3)"
-FFMPEG_PREFIX="$(brew --prefix ffmpeg)"
-cp -RL "$SDL3_PREFIX"/lib/libSDL3*.dylib "$APP/Contents/Frameworks/" || true
-cp -RL "$FFMPEG_PREFIX"/lib/libavcodec*.dylib "$APP/Contents/Frameworks/" || true
-cp -RL "$FFMPEG_PREFIX"/lib/libavformat*.dylib "$APP/Contents/Frameworks/" || true
-cp -RL "$FFMPEG_PREFIX"/lib/libavutil*.dylib "$APP/Contents/Frameworks/" || true
-cp -RL "$FFMPEG_PREFIX"/lib/libswresample*.dylib "$APP/Contents/Frameworks/" || true
+# Bundle SDL3 and FFmpeg built for macOS 11+ (scripts/build_macos_deps.sh).
+# Only the major-version file of each: that is the install name they load each other by.
+DEPS="${MACOS_DEPS:-dist/macos-deps}"
+[ -f "$DEPS/lib/libSDL3.0.dylib" ] || bash scripts/build_macos_deps.sh "$DEPS"
+cp -L "$DEPS"/lib/libSDL3.0.dylib "$APP/Contents/Frameworks/"
+for name in avcodec avformat avutil swresample; do
+  cp -L "$DEPS/lib/lib$name".+([0-9]).dylib "$APP/Contents/Frameworks/"
+done
 
-# Fix transitive Homebrew dylib paths inside Frameworks
-for lib in "$APP"/Contents/Frameworks/*.dylib; do
-  chmod u+w "$lib" || true
-  dylibbundler -of -b -x "$lib" -d "$APP/Contents/Frameworks" -p "@loader_path/" || true
+# Fail the build if anything shipped needs a newer macOS than Info.plist promises
+for bin in "$APP"/Contents/MacOS/* "$APP"/Contents/Frameworks/*.dylib; do
+  minos="$(otool -l "$bin" | awk '$1=="minos"||$1=="version"&&m{print $2; exit} /LC_VERSION_MIN_MACOSX/{m=1}')"
+  if [ "${minos%%.*}" -gt 11 ]; then
+    echo "ERROR: $bin requires macOS $minos" >&2
+    exit 1
+  fi
 done
 
 # Generate macOS .icns icon from app_icon.png (exact iconutil sizes)
@@ -68,6 +72,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>

@@ -139,6 +139,23 @@ impl SDL_Event {
         0
     }
 
+    /// `SDL_Keymod` of a key event (offset 32 in `SDL_KeyboardEvent`).
+    pub fn keymod(&self) -> u16 {
+        if self.event_type == SDL_EVENT_KEY_DOWN {
+            return u16::from_ne_bytes([self._padding[28], self._padding[29]]);
+        }
+        0
+    }
+
+    /// Vertical wheel delta (offset 28 in `SDL_MouseWheelEvent`).
+    pub fn wheel_y(&self) -> f32 {
+        if self.event_type == SDL_EVENT_MOUSE_WHEEL {
+            let p = &self._padding;
+            return f32::from_ne_bytes([p[24], p[25], p[26], p[27]]);
+        }
+        0.0
+    }
+
     pub fn is_key_repeat(&self) -> bool {
         if self.event_type == SDL_EVENT_KEY_DOWN && self._padding.len() >= 34 {
             return self._padding[33] != 0;
@@ -241,6 +258,9 @@ pub struct Sdl3Api {
     pub sdl_put_audio_stream_data: unsafe extern "C" fn(*mut SDL_AudioStream, *const c_void, c_int) -> bool,
     pub sdl_resume_audio_stream_device: unsafe extern "C" fn(*mut SDL_AudioStream) -> bool,
     pub sdl_destroy_audio_stream: unsafe extern "C" fn(*mut SDL_AudioStream),
+    pub sdl_get_audio_stream_queued: unsafe extern "C" fn(*mut SDL_AudioStream) -> c_int,
+    pub sdl_create_system_cursor: Option<unsafe extern "C" fn(c_int) -> *mut c_void>,
+    pub sdl_set_cursor: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
 }
 
 impl Sdl3Api {
@@ -301,6 +321,9 @@ impl Sdl3Api {
                 sdl_put_audio_stream_data: lib.get_sym("SDL_PutAudioStreamData")?,
                 sdl_resume_audio_stream_device: lib.get_sym("SDL_ResumeAudioStreamDevice")?,
                 sdl_destroy_audio_stream: lib.get_sym("SDL_DestroyAudioStream")?,
+                sdl_get_audio_stream_queued: lib.get_sym("SDL_GetAudioStreamQueued")?,
+                sdl_create_system_cursor: lib.get_sym("SDL_CreateSystemCursor").ok(),
+                sdl_set_cursor: lib.get_sym("SDL_SetCursor").ok(),
                 _lib: lib,
             })
         }

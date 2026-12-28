@@ -2,7 +2,7 @@ use crate::decoder::{DecodedFrameView, PixelLayout};
 use crate::ffi::sdl3::{
     Sdl3Api, SDL_AudioSpec, SDL_AudioStream, SDL_Event, SDL_FRect, SDL_Point, SDL_Renderer,
     SDL_Texture, SDL_Window, SDLK_F11, SDL_AUDIO_S16LE, SDL_EVENT_KEY_DOWN,
-    SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_QUIT, SDL_EVENT_WINDOW_CLOSE_REQUESTED,
+    SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_QUIT, SDL_EVENT_WINDOW_CLOSE_REQUESTED,
     SDL_HITTEST_DRAGGABLE, SDL_HITTEST_NORMAL, SDL_HITTEST_RESIZE_BOTTOM,
     SDL_HITTEST_RESIZE_BOTTOMLEFT, SDL_HITTEST_RESIZE_BOTTOMRIGHT, SDL_HITTEST_RESIZE_LEFT,
     SDL_HITTEST_RESIZE_RIGHT, SDL_HITTEST_RESIZE_TOP, SDL_HITTEST_RESIZE_TOPLEFT,
@@ -30,6 +30,10 @@ pub const DASHBOARD_WIDTH: u32 = 1120;
 pub const DASHBOARD_HEIGHT: u32 = 740;
 pub const TOOLBAR_HEIGHT: u32 = 44;
 pub const HEADER_BAR_HEIGHT: f32 = 48.0;
+/// Headline that turns the Home hero button into "Cancel".
+pub const RECONNECTING_HEADLINE: &str = "Reconnecting...";
+const DELETE_CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+const FULLSCREEN_KEY: &str = if cfg!(target_os = "macos") { "Ctrl+Cmd+F" } else { "F11" };
 
 /// Sub-sections inside the Settings view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,8 +71,10 @@ pub enum UiAction {
     ResetDefaultSettings,
     MinimizeWindow,
     MaximizeRestoreWindow,
-    PrevRecordingsPage,
-    NextRecordingsPage,
+    /// Carries the target page index, already clamped.
+    PrevRecordingsPage(usize),
+    NextRecordingsPage(usize),
+    Back,
     Quit,
 }
 
@@ -101,6 +107,10 @@ pub struct DashboardViewState<'a> {
     pub status_toast: Option<&'a str>,
     pub thumbnails: Option<&'a std::collections::HashMap<PathBuf, crate::thumbnail::VideoThumbnail>>,
     pub recordings_page: usize,
+    /// Seconds without a new video frame (0 while frames are flowing).
+    pub stall_secs: u64,
+    /// Recording awaiting its delete confirmation (filled in by `render_dashboard`).
+    pub pending_delete: Option<&'a Path>,
 }
 
 impl<'a> DashboardViewState<'a> {
@@ -149,6 +159,9 @@ struct UiCacheKey {
     recordings_len: usize,
     recordings_page: usize,
     anim_bucket: u32,
+    stall_secs: u64,
+    pending_delete: Option<PathBuf>,
+    thumbnails_len: usize,
 }
 
 fn find_hovered_zone_index(hit_zones: &[HitZone], mx: f32, my: f32) -> Option<usize> {
@@ -271,6 +284,11 @@ pub struct Sdl3Renderer {
     applied_video_h: u32,
     last_ui_cache_key: Option<UiCacheKey>,
     cached_center_video_viewport: Option<SDL_FRect>,
+    pending_delete: Option<(PathBuf, std::time::Instant)>,
+    failed_thumbnails: std::collections::HashSet<PathBuf>,
+    arrow_cursor: *mut c_void,
+    pointer_cursor: *mut c_void,
+    pointer_shown: bool,
 }
 
 impl Sdl3Renderer {
@@ -357,6 +375,12 @@ impl Sdl3Renderer {
 
             let ui_canvas = UiCanvas::new(win_w as usize, win_h as usize);
 
+            // SDL_SYSTEM_CURSOR_DEFAULT = 0, SDL_SYSTEM_CURSOR_POINTER = 11
+            let (arrow_cursor, pointer_cursor) = match api.sdl_create_system_cursor {
+                Some(create) => (create(0), create(11)),
+                None => (ptr::null_mut(), ptr::null_mut()),
+            };
+
             let inst = Self {
                 api,
                 window,
@@ -392,6 +416,11 @@ impl Sdl3Renderer {
                 applied_video_h: 0,
                 last_ui_cache_key: None,
                 cached_center_video_viewport: None,
+                pending_delete: None,
+                failed_thumbnails: std::collections::HashSet::new(),
+                arrow_cursor,
+                pointer_cursor,
+                pointer_shown: false,
             };
             let _ = inst.sync_and_query_metrics();
             Ok(inst)
@@ -556,14 +585,23 @@ impl Sdl3Renderer {
             self.cached_recordings = scan_recordings(record_dir);
             self.last_recordings_scan = std::time::Instant::now();
             self.thumbnail_cache.retain(|p, _| p.exists());
-            if self.active_tab == NavTab::Recordings {
-                for rec in &self.cached_recordings {
-                    if !self.thumbnail_cache.contains_key(&rec.full_path) {
-                        if let Some(thumb) =
-                            crate::thumbnail::extract_video_thumbnail(&rec.full_path, 240, 136)
-                        {
-                            self.thumbnail_cache.insert(rec.full_path.clone(), thumb);
-                        }
+            // A forced rescan retries failures (e.g. a file that was still being written).
+            if force {
+                self.failed_thumbnails.clear();
+            }
+        }
+        // At most one extraction per call so the UI never freezes on a large library.
+        if self.active_tab == NavTab::Recordings {
+            let next = self.cached_recordings.iter().map(|r| &r.full_path).find(|p| {
+                !self.thumbnail_cache.contains_key(*p) && !self.failed_thumbnails.contains(*p)
+            });
+            if let Some(path) = next.cloned() {
+                match crate::thumbnail::extract_video_thumbnail(&path, 240, 136) {
+                    Some(thumb) => {
+                        self.thumbnail_cache.insert(path, thumb);
+                    }
+                    None => {
+                        self.failed_thumbnails.insert(path);
                     }
                 }
             }
@@ -741,19 +779,26 @@ impl Sdl3Renderer {
                 if event.event_type == SDL_EVENT_KEY_DOWN && !event.is_key_repeat() {
                     let key = event.keycode();
                     let scancode = event.scancode();
-                    if key == SDLK_F11 || scancode == SDL_SCANCODE_F11 {
+                    let keymod = event.keymod();
+                    let ctrl = keymod & 0x00C0 != 0;
+                    let gui = keymod & 0x0C00 != 0;
+                    let mac = cfg!(target_os = "macos");
+                    let is_f = key == 0x66 || key == 0x46;
+                    if key == SDLK_F11 || scancode == SDL_SCANCODE_F11 || (mac && ctrl && gui && is_f)
+                    {
                         actions.push(UiAction::ToggleWindowFullscreen);
-                    } else if key == 0x1B {
-                        // Esc exits fullscreen if currently fullscreen; otherwise quits app
-                        if self.is_window_fullscreen() {
-                            actions.push(UiAction::ToggleWindowFullscreen);
-                        } else {
+                    } else if ctrl || gui {
+                        // Shortcuts never fall through to the bare R / M / F hotkeys.
+                        if key == 0x71 || (mac && gui && key == 0x77) {
                             actions.push(UiAction::Quit);
                             return actions;
                         }
-                    } else if key == 0x71 || key == 0x51 {
-                        actions.push(UiAction::Quit);
-                        return actions;
+                    } else if key == 0x1B {
+                        if self.is_window_fullscreen() {
+                            actions.push(UiAction::ToggleWindowFullscreen);
+                        } else {
+                            actions.push(UiAction::Back);
+                        }
                     } else if key == 0x72 || key == 0x52 || key == 21 {
                         if self.last_record_toggle.elapsed()
                             >= std::time::Duration::from_millis(280)
@@ -766,9 +811,23 @@ impl Sdl3Renderer {
                             self.last_mic_toggle = std::time::Instant::now();
                             actions.push(UiAction::ToggleMic);
                         }
-                    } else if key == 0x66 || key == 0x46 {
+                    } else if is_f {
                         actions.push(UiAction::ToggleFullscreenMirror);
+                    } else {
+                        // Left / Up / PageUp and Right / Down / PageDown page the recordings grid.
+                        match key {
+                            0x4000_0050 | 0x4000_0052 | 0x4000_004B => {
+                                self.turn_page(false, &mut actions)
+                            }
+                            0x4000_004F | 0x4000_0051 | 0x4000_004E => {
+                                self.turn_page(true, &mut actions)
+                            }
+                            _ => {}
+                        }
                     }
+                }
+                if event.event_type == SDL_EVENT_MOUSE_WHEEL && event.wheel_y() != 0.0 {
+                    self.turn_page(event.wheel_y() < 0.0, &mut actions);
                 }
                 if event.event_type == SDL_EVENT_MOUSE_BUTTON_DOWN {
                     let (mx, my) = self.mouse_position();
@@ -776,11 +835,20 @@ impl Sdl3Renderer {
                     for zone in self.hit_zones.iter().rev() {
                         if point_in_rect(mx, my, &zone.rect) {
                             match &zone.action {
-                                UiAction::PrevRecordingsPage => {
-                                    self.recordings_page = self.recordings_page.saturating_sub(1);
+                                UiAction::PrevRecordingsPage(page)
+                                | UiAction::NextRecordingsPage(page) => {
+                                    self.recordings_page = *page;
                                 }
-                                UiAction::NextRecordingsPage => {
-                                    self.recordings_page = self.recordings_page.saturating_add(1);
+                                // First click arms the button, a second within 3s deletes.
+                                UiAction::DeleteRecording(path) => {
+                                    let confirmed = self.pending_delete.take().is_some_and(
+                                        |(p, t)| p == *path && t.elapsed() < DELETE_CONFIRM_WINDOW,
+                                    );
+                                    if !confirmed {
+                                        self.pending_delete =
+                                            Some((path.clone(), std::time::Instant::now()));
+                                        break;
+                                    }
                                 }
                                 UiAction::SwitchSettingsSection(sec) => {
                                     self.settings_section = *sec;
@@ -799,6 +867,22 @@ impl Sdl3Renderer {
             }
         }
         actions
+    }
+
+    /// Pages the recordings grid using the on-screen arrows' targets, so it stays in range.
+    fn turn_page(&mut self, forward: bool, actions: &mut Vec<UiAction>) {
+        if self.active_tab != NavTab::Recordings {
+            return;
+        }
+        let target = self.hit_zones.iter().find_map(|z| match z.action {
+            UiAction::NextRecordingsPage(p) if forward => Some(p),
+            UiAction::PrevRecordingsPage(p) if !forward => Some(p),
+            _ => None,
+        });
+        if let Some(page) = target {
+            self.recordings_page = page;
+            actions.push(UiAction::NextRecordingsPage(page));
+        }
     }
 
     /// Legacy helper kept for compatibility with existing callers/tests.
@@ -851,6 +935,26 @@ impl Sdl3Renderer {
         };
 
         let hovered_zone_idx = find_hovered_zone_index(&self.hit_zones, mx, my);
+        if hovered_zone_idx.is_some() != self.pointer_shown {
+            self.pointer_shown = hovered_zone_idx.is_some();
+            let cursor = if self.pointer_shown {
+                self.pointer_cursor
+            } else {
+                self.arrow_cursor
+            };
+            if let Some(set_cursor) = self.api.sdl_set_cursor {
+                if !cursor.is_null() {
+                    unsafe {
+                        set_cursor(cursor);
+                    }
+                }
+            }
+        }
+        let pending_delete = self
+            .pending_delete
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < DELETE_CONFIRM_WINDOW)
+            .map(|(p, _)| p.clone());
         let mut current_key = UiCacheKey {
             win_w_px: pw,
             win_h_px: ph,
@@ -883,6 +987,9 @@ impl Sdl3Renderer {
             recordings_len: state.recordings.len(),
             recordings_page: self.recordings_page,
             anim_bucket,
+            stall_secs: state.stall_secs,
+            pending_delete: pending_delete.clone(),
+            thumbnails_len: self.thumbnail_cache.len(),
         };
 
         let mut enriched_state = *state;
@@ -890,6 +997,7 @@ impl Sdl3Renderer {
             enriched_state.thumbnails = Some(&self.thumbnail_cache);
         }
         enriched_state.recordings_page = self.recordings_page;
+        enriched_state.pending_delete = pending_delete.as_deref();
 
         let needs_ui_redraw =
             self.ui_texture.is_null() || self.last_ui_cache_key.as_ref() != Some(&current_key);
@@ -911,6 +1019,8 @@ impl Sdl3Renderer {
                     state.settings.mic_enabled,
                     state.fps,
                     is_win_fs,
+                    state.status_toast,
+                    state.stall_secs,
                 );
                 if !self.hit_test_ctx.is_null() {
                     unsafe {
@@ -1133,6 +1243,8 @@ impl Sdl3Renderer {
             status_toast: None,
             thumbnails: None,
             recordings_page: 0,
+            stall_secs: 0,
+            pending_delete: None,
         };
         self.render_dashboard(&state);
     }
@@ -1186,6 +1298,8 @@ impl Sdl3Renderer {
             status_toast: None,
             thumbnails: None,
             recordings_page: 0,
+            stall_secs: 0,
+            pending_delete: None,
         };
         self.render_dashboard(&state);
         Ok(())
@@ -1222,6 +1336,8 @@ impl Sdl3Renderer {
             status_toast: None,
             thumbnails: None,
             recordings_page: 0,
+            stall_secs: 0,
+            pending_delete: None,
         };
         self.render_dashboard(&state);
         Ok(())
@@ -1921,6 +2037,8 @@ fn draw_right_column_cards(
         "Stop Recording"
     } else if !state.is_mirroring && state.settings.auto_record {
         "Auto-Record: On"
+    } else if !state.is_mirroring {
+        "Record on Connect"
     } else {
         "Start Recording"
     };
@@ -2098,8 +2216,10 @@ fn draw_right_column_cards(
                 )
             } else {
                 format!(
-                    "Native • {} FPS • {} Mbps",
-                    state.settings.target_fps, state.settings.bitrate_mbps
+                    "{} • {} FPS • {} Mbps",
+                    if state.settings.light_decode { "1920p" } else { "Native" },
+                    state.settings.target_fps,
+                    state.settings.bitrate_mbps
                 )
             }
         }
@@ -2289,7 +2409,10 @@ fn draw_center_home_hero_view(
         1.0,
     );
 
-    let btn_label = if state.is_connecting {
+    let reconnecting = state.headline == RECONNECTING_HEADLINE;
+    let btn_label = if reconnecting {
+        "Cancel"
+    } else if state.is_connecting {
         "Connecting..."
     } else {
         "Start Mirroring"
@@ -2314,7 +2437,11 @@ fn draw_center_home_hero_view(
 
     hit_zones.push(HitZone {
         rect: btn_rect,
-        action: UiAction::StartMirroring,
+        action: if reconnecting {
+            UiAction::StopMirroring
+        } else {
+            UiAction::StartMirroring
+        },
     });
 
     // 3. Draw Bottom Connection Banner
@@ -2447,8 +2574,12 @@ fn draw_center_live_mirror_view(
     let bar_h = 52.0;
     let bar_cy = card_y + bar_h * 0.5;
 
-    canvas.draw_circle(card_x + 24.0, bar_cy, 5.0, LIVE_GREEN, 1.0);
-    let meta = if let Some(plat) = state.platform_label {
+    let stalled = state.stall_secs > 0;
+    let dot = if stalled { WARNING_AMBER } else { LIVE_GREEN };
+    canvas.draw_circle(card_x + 24.0, bar_cy, 5.0, dot, 1.0);
+    let meta = if stalled {
+        format!("No new frames · {}s", state.stall_secs)
+    } else if let Some(plat) = state.platform_label {
         format!(
             "Live ({})  •  {}×{}  •  {} FPS",
             plat, state.stream_width, state.stream_height, state.fps
@@ -2545,7 +2676,8 @@ fn draw_center_live_mirror_view(
     } else {
         APPLE_BLUE_SOFT
     };
-    draw_small_pill(canvas, &f11_rect, "F11 Full", f11_bg, APPLE_BLUE);
+    let fs_label = if cfg!(target_os = "macos") { "Full" } else { "F11 Full" };
+    draw_small_pill(canvas, &f11_rect, fs_label, f11_bg, APPLE_BLUE);
     hit_zones.push(HitZone {
         rect: f11_rect,
         action: UiAction::ToggleWindowFullscreen,
@@ -2670,7 +2802,7 @@ fn draw_center_recordings_view(
             1.0,
         );
         let empty_hint = canvas.fit_text_to_width(
-            "Click 'Start Recording' on the right panel while mirroring to record lossless MP4 video.",
+            "While mirroring, press R or the record button to save lossless MP4 video here.",
             card_w - 48.0,
             13.2,
             FontWeight::Regular,
@@ -2735,7 +2867,7 @@ fn draw_center_recordings_view(
         draw_small_pill(canvas, &prev_rect, "<", prev_bg, TEXT_PRIMARY);
         hit_zones.push(HitZone {
             rect: prev_rect,
-            action: UiAction::PrevRecordingsPage,
+            action: UiAction::PrevRecordingsPage(current_page.saturating_sub(1)),
         });
 
         canvas.draw_text_centered(
@@ -2756,7 +2888,7 @@ fn draw_center_recordings_view(
         draw_small_pill(canvas, &next_rect, ">", next_bg, TEXT_PRIMARY);
         hit_zones.push(HitZone {
             rect: next_rect,
-            action: UiAction::NextRecordingsPage,
+            action: UiAction::NextRecordingsPage((current_page + 1).min(total_pages - 1)),
         });
     }
 
@@ -2905,7 +3037,11 @@ fn draw_center_recordings_view(
         } else {
             PILL_NEUTRAL
         };
-        draw_small_pill(canvas, &del_rect, "Delete", del_bg, TEXT_BODY);
+        if state.pending_delete == Some(entry.full_path.as_path()) {
+            draw_small_pill(canvas, &del_rect, "Confirm?", ERROR_BG, ERROR_RED);
+        } else {
+            draw_small_pill(canvas, &del_rect, "Delete", del_bg, TEXT_BODY);
+        }
         hit_zones.push(HitZone {
             rect: del_rect,
             action: UiAction::DeleteRecording(entry.full_path.clone()),
@@ -3312,7 +3448,11 @@ fn draw_center_settings_view(
                 ),
                 (
                     "Keyboard Shortcuts",
-                    "F11: Toggle Fullscreen  •  F: Expand/Compact  •  R: Start/Stop Recording  •  M: Toggle Mic",
+                    if cfg!(target_os = "macos") {
+                        "Ctrl+Cmd+F: Fullscreen  •  F: Expand/Compact  •  R: Record  •  M: Mic"
+                    } else {
+                        "F11: Toggle Fullscreen  •  F: Expand/Compact  •  R: Start/Stop Recording  •  M: Toggle Mic"
+                    },
                 ),
             ];
 
@@ -3531,6 +3671,8 @@ fn draw_live_toolbar_strip_with_Zones(
     is_mic_enabled: bool,
     fps: u32,
     is_window_fullscreen: bool,
+    toast: Option<&str>,
+    stall_secs: u64,
 ) -> f32 {
     let s = canvas.scale;
     let phys_y0 = (y_top * s).round() as i32;
@@ -3869,9 +4011,33 @@ fn draw_live_toolbar_strip_with_Zones(
     // 2. Left Draggable Status Section: Brand Icon + Green Live Dot + Title (if wide) + FPS badge
     canvas.draw_app_brand_icon(8.0, cy - 11.0, 22.0);
     let dot_cx = 37.0;
-    canvas.draw_circle(dot_cx, cy, 4.4, LIVE_GREEN, 1.0);
+    let dot = if stall_secs > 0 { WARNING_AMBER } else { LIVE_GREEN };
+    canvas.draw_circle(dot_cx, cy, 4.4, dot, 1.0);
 
     let mut cur_x = 46.0;
+    // A toast or stall notice takes over the status area, trimmed to fit narrow windows.
+    let notice = toast
+        .map(str::to_string)
+        .or_else(|| (stall_secs > 0).then(|| format!("No new frames · {}s", stall_secs)));
+    if let Some(notice) = notice {
+        let fitted = canvas.fit_text_to_width(
+            &notice,
+            (first_btn_x - cur_x - 6.0).max(20.0),
+            TOOLBAR_META_SIZE,
+            FontWeight::Semibold,
+        );
+        let cap = canvas.cap_height(TOOLBAR_META_SIZE, FontWeight::Semibold);
+        canvas.draw_text_baseline(
+            &fitted,
+            cur_x,
+            cy + cap * 0.5,
+            TOOLBAR_META_SIZE,
+            FontWeight::Semibold,
+            TEXT_PRIMARY,
+            1.0,
+        );
+        return first_btn_x;
+    }
     if bar_w >= 540.0 {
         let title_cap = canvas.cap_height(TOOLBAR_TITLE_SIZE, FontWeight::Semibold);
         canvas.draw_text_baseline(
@@ -3888,8 +4054,7 @@ fn draw_live_toolbar_strip_with_Zones(
                 + 10.0;
     }
 
-    let fps_val = if fps > 0 { fps } else { 60 };
-    let fps_label = format!("{} FPS", fps_val);
+    let fps_label = format!("{} FPS", fps);
     let fps_w = canvas.measure_text_width(&fps_label, TOOLBAR_META_SIZE, FontWeight::Semibold);
     if cur_x + fps_w + 6.0 <= first_btn_x {
         let fps_cap = canvas.cap_height(TOOLBAR_META_SIZE, FontWeight::Semibold);
@@ -3910,10 +4075,10 @@ fn draw_live_toolbar_strip_with_Zones(
     }
 
     if bar_w >= 680.0 {
-        let f11_hint = if is_window_fullscreen {
-            "Press F11 or Esc to exit Fullscreen"
+        let f11_hint = &if is_window_fullscreen {
+            format!("Press {} or Esc to exit Fullscreen", FULLSCREEN_KEY)
         } else {
-            "Press F11 for Fullscreen"
+            format!("Press {} for Fullscreen", FULLSCREEN_KEY)
         };
         let hw = canvas.measure_text_width(f11_hint, 11.8, FontWeight::Regular);
         if cur_x + hw + 10.0 <= first_btn_x {
@@ -3956,6 +4121,8 @@ pub fn draw_live_toolbar_strip(
         is_mic_enabled,
         fps,
         false,
+        None,
+        0,
     );
 }
 
@@ -3989,6 +4156,8 @@ pub fn draw_startup_screen_canvas(
         status_toast: None,
         thumbnails: None,
         recordings_page: 0,
+        stall_secs: 0,
+        pending_delete: None,
     };
     let mut zones = Vec::new();
     let _ = draw_bento_dashboard_canvas(
@@ -4032,6 +4201,8 @@ pub fn export_preview_snapshots(dir: &Path) -> io::Result<()> {
         status_toast: None,
         thumbnails: None,
         recordings_page: 0,
+        stall_secs: 0,
+        pending_delete: None,
     };
     let _ = draw_bento_dashboard_canvas(
         &mut canvas_home,
@@ -4067,6 +4238,8 @@ pub fn export_preview_snapshots(dir: &Path) -> io::Result<()> {
         status_toast: None,
         thumbnails: None,
         recordings_page: 0,
+        stall_secs: 0,
+        pending_delete: None,
     };
     let _ = draw_bento_dashboard_canvas(
         &mut canvas_settings,
@@ -4101,6 +4274,8 @@ pub fn export_preview_snapshots(dir: &Path) -> io::Result<()> {
         status_toast: None,
         thumbnails: None,
         recordings_page: 0,
+        stall_secs: 0,
+        pending_delete: None,
     };
     let _ = draw_bento_dashboard_canvas(
         &mut canvas_about,
@@ -4126,6 +4301,8 @@ pub fn export_preview_snapshots(dir: &Path) -> io::Result<()> {
         false,
         60,
         false,
+        None,
+        0,
     );
     canvas_toolbar.save_png(&dir.join("ui_compact_phone_toolbar.png"))?;
 
@@ -4191,6 +4368,8 @@ pub fn export_preview_snapshots(dir: &Path) -> io::Result<()> {
         status_toast: None,
         thumbnails: Some(&thumb_map),
         recordings_page: 0,
+        stall_secs: 0,
+        pending_delete: None,
     };
     let _ = draw_bento_dashboard_canvas(
         &mut canvas_rec,
@@ -4269,8 +4448,13 @@ impl Sdl3AudioPlayer {
     }
 
     pub fn play(&mut self, pcm_bytes: &[u8]) {
+        // 250ms of 48kHz stereo S16. Beyond that, drop packets so audio can't drift behind video.
+        const MAX_QUEUED_BYTES: i32 = 48_000;
         if !self.stream.is_null() && !pcm_bytes.is_empty() {
             unsafe {
+                if (self.api.sdl_get_audio_stream_queued)(self.stream) > MAX_QUEUED_BYTES {
+                    return;
+                }
                 (self.api.sdl_put_audio_stream_data)(
                     self.stream,
                     pcm_bytes.as_ptr() as *const std::ffi::c_void,
@@ -4348,6 +4532,8 @@ mod tests {
             true,
             60,
             false,
+            None,
+            0,
         );
         assert!(
             first_btn_x >= 96.0,

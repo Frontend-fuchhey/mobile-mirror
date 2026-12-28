@@ -22,6 +22,7 @@ use crate::protocol::{
 };
 use crate::renderer::{
     DashboardViewState, Sdl3AudioPlayer, Sdl3Renderer, UiAction, DASHBOARD_HEIGHT, DASHBOARD_WIDTH,
+    RECONNECTING_HEADLINE,
 };
 use crate::settings::{
     open_folder_in_explorer, open_media_file, reveal_file_in_explorer, AppSettings, HwBackendPref,
@@ -36,6 +37,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// How long to retry after a dropped stream before returning to the dashboard.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Consecutive decode errors before the decoder is rebuilt.
+const MAX_DECODE_ERRORS: u32 = 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupMode {
@@ -223,13 +229,14 @@ fn print_usage() {
          \x20 Click [Mic]             or press [M]  Toggle phone voice-isolated microphone\n\
          \x20 Press [F11]                           Toggle Fullscreen Mirror View\n\
          \x20 Press [F]                             Toggle Compact Window / Dashboard Mirror View\n\
-         \x20 Press [Q] or [Esc]                    Exit Fullscreen / Quit Mobile Mirror"
+         \x20 Press [Esc]                           Exit Fullscreen / Back to Home\n\
+         \x20 Press [Ctrl+Q] / [Cmd+Q] / [Cmd+W]    Quit Mobile Mirror (Cmd+W on macOS)"
     );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionOutcome {
-    /// User explicitly closed the window or pressed `Q` / `Esc`.
+    /// User explicitly closed the window or pressed the quit shortcut.
     UserQuit,
     /// User clicked `[Stop]` to disconnect mirroring and return to the Home Hero view.
     UserStoppedStream,
@@ -255,6 +262,12 @@ fn main() {
     if let Some(ref hw) = config.preferred_hw {
         settings.hw_backend = HwBackendPref::from_opt_str(Some(hw));
     }
+    // Only cuvid decodes on the GPU here (the other hw contexts aren't wired into decoder.rs).
+    // shortcut: probed once at launch; re-probe if the decoder setting should apply live.
+    let gpu_decode = HwDecoder::new(settings.hw_backend.cli_value())
+        .map(|d| d.backend_name().contains("cuvid"))
+        .unwrap_or(false);
+    settings.set_light_decode(!gpu_decode);
 
     // Headless or explicit direct-connect mode
     if !config.enable_display || config.startup_mode == StartupMode::DirectConnect {
@@ -301,6 +314,7 @@ fn main() {
 
     let mut last_saved_recording: Option<String> = None;
     let mut force_immediate_connect = false;
+    let mut reconnecting = false;
 
     loop {
         let source = match run_startup_ui(
@@ -309,6 +323,7 @@ fn main() {
             &mut settings,
             &mut last_saved_recording,
             force_immediate_connect,
+            reconnecting,
         ) {
             Some(src) => src,
             None => {
@@ -317,6 +332,7 @@ fn main() {
             }
         };
         force_immediate_connect = false;
+        reconnecting = false;
 
         let outcome = run_streaming_session(
             source,
@@ -349,7 +365,9 @@ fn main() {
                 renderer.show_toast("Mirroring stopped — click 'Start Mirroring' to reconnect");
             }
             SessionOutcome::Disconnected => {
-                println!("[Mobile Mirror] USB stream ended — waiting for USB reconnection...");
+                println!("[Mobile Mirror] Stream lost — reconnecting...");
+                force_immediate_connect = true;
+                reconnecting = true;
             }
             SessionOutcome::UserQuit => break,
         }
@@ -364,6 +382,7 @@ fn run_startup_ui(
     settings: &mut AppSettings,
     last_saved_recording: &mut Option<String>,
     force_immediate_connect: bool,
+    reconnecting: bool,
 ) -> Option<Box<dyn PacketSource>> {
     let mut connector = UnifiedDeviceConnector::new(
         config.port,
@@ -374,6 +393,10 @@ fn run_startup_ui(
     );
     if force_immediate_connect {
         connector.trigger_connect_now();
+    }
+    let mut reconnect_deadline = reconnecting.then(|| Instant::now() + RECONNECT_TIMEOUT);
+    if reconnecting {
+        renderer.active_tab = NavTab::Home;
     }
 
     loop {
@@ -401,9 +424,25 @@ fn run_startup_ui(
                         renderer.show_toast("Starting USB screen mirroring...");
                     }
                 }
-                UiAction::StopMirroring => {
+                UiAction::Back if reconnect_deadline.is_none() => {
+                    renderer.active_tab = NavTab::Home;
+                }
+                UiAction::StopMirroring | UiAction::Back => {
                     settings.auto_connect_usb = false;
-                    connector.set_auto_connect_usb(false);
+                    if reconnect_deadline.take().is_some() {
+                        // A fresh connector discards any connection attempt already in flight.
+                        connector.set_airplay_enabled(false);
+                        connector = UnifiedDeviceConnector::new(
+                            config.port,
+                            settings.to_stream_quality(),
+                            false,
+                            settings.airplay_enabled,
+                            "Mobile Mirror",
+                        );
+                        renderer.show_toast("Reconnect cancelled");
+                    } else {
+                        connector.set_auto_connect_usb(false);
+                    }
                 }
                 UiAction::ToggleRecord => {
                     settings.auto_record = !settings.auto_record;
@@ -460,16 +499,16 @@ fn run_startup_ui(
                     reveal_file_in_explorer(&path);
                 }
                 UiAction::DeleteRecording(path) => {
-                    if std::fs::remove_file(&path).is_ok() {
-                        renderer.refresh_recordings_if_needed(&config.record_dir, true);
-                        renderer.show_toast("Deleted recording");
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            renderer.refresh_recordings_if_needed(&config.record_dir, true);
+                            renderer.show_toast("Deleted recording");
+                        }
+                        Err(e) => renderer.show_toast(format!("Could not delete: {}", e)),
                     }
                 }
-                UiAction::PrevRecordingsPage => {
-                    renderer.recordings_page = renderer.recordings_page.saturating_sub(1);
-                }
-                UiAction::NextRecordingsPage => {
-                    renderer.recordings_page = renderer.recordings_page.saturating_add(1);
+                UiAction::PrevRecordingsPage(page) | UiAction::NextRecordingsPage(page) => {
+                    renderer.recordings_page = page;
                 }
                 UiAction::CycleFps => {
                     settings.cycle_fps();
@@ -560,7 +599,9 @@ fn run_startup_ui(
                     renderer.toggle_window_fullscreen();
                 }
                 UiAction::ResetDefaultSettings => {
+                    let light = settings.light_decode;
                     *settings = AppSettings::default();
+                    settings.set_light_decode(light);
                     settings.save(&config.record_dir);
                     renderer.set_always_on_top(false);
                     connector.set_quality(settings.to_stream_quality());
@@ -585,13 +626,28 @@ fn run_startup_ui(
             Vec::new()
         };
 
+        if reconnect_deadline.is_some_and(|d| Instant::now() >= d) {
+            reconnect_deadline = None;
+            connector.set_auto_connect_usb(settings.auto_connect_usb);
+            renderer.show_toast("Couldn't reconnect. Check the phone and cable, then Start Mirroring");
+        }
+        let retrying = reconnect_deadline.is_some();
+
         let view_state = DashboardViewState {
             active_tab: renderer.active_tab,
             settings,
-            headline: connector.latest_headline(),
-            subtext: connector.latest_subtext(),
-            is_connecting: connector.latest_is_connecting(),
-            is_warning: connector.latest_is_warning(),
+            headline: if retrying {
+                RECONNECTING_HEADLINE
+            } else {
+                connector.latest_headline()
+            },
+            subtext: if retrying {
+                "Stream lost. Press Esc or Cancel to stop."
+            } else {
+                connector.latest_subtext()
+            },
+            is_connecting: retrying || connector.latest_is_connecting(),
+            is_warning: !retrying && connector.latest_is_warning(),
             is_mirroring: false,
             device_serial: connector.latest_device_serial(),
             platform_label: connector.latest_platform().map(|p| p.label()),
@@ -606,6 +662,8 @@ fn run_startup_ui(
             status_toast: toast_msg.as_deref(),
             thumbnails: None,
             recordings_page: renderer.recordings_page,
+            stall_secs: 0,
+            pending_delete: None,
         };
         renderer.render_dashboard(&view_state);
 
@@ -658,8 +716,12 @@ fn run_streaming_session(
                             }
                         }
                     }
-                    Ok(None) | Err(_) => {
+                    Ok(None) => {
                         println!("[Mobile Mirror] {} stream closed.", source.platform().label());
+                        break;
+                    }
+                    Err(e) => {
+                        println!("[Mobile Mirror] {} stream lost: {}", source.platform().label(), e);
                         break;
                     }
                 }
@@ -861,6 +923,10 @@ fn run_playback_loop(
     let mut last_idle_render = Instant::now();
     let mut last_rec_elapsed_secs = 0u64;
     let mut session_outcome = SessionOutcome::Disconnected;
+    let mut decode_errors = 0u32;
+    let mut last_frame = Instant::now();
+    let mut stall_secs = 0u64;
+    let heartbeats = header.framed && platform == DevicePlatform::AndroidUsb;
 
     // Default live mirroring sessions to the compact phone-shaped window.
     // Users can still click `Dash` or press `[F]` during mirroring to inspect the dashboard.
@@ -905,6 +971,7 @@ fn run_playback_loop(
                     renderer.active_tab = NavTab::Home;
                     settings.fullscreen_mirror = true;
                 }
+                UiAction::Back => renderer.active_tab = NavTab::Home,
                 UiAction::ToggleMic => {
                     settings.mic_enabled = !settings.mic_enabled;
                     mic_active.store(settings.mic_enabled, Ordering::Relaxed);
@@ -979,16 +1046,16 @@ fn run_playback_loop(
                 UiAction::PlayRecording(path) => open_media_file(&path),
                 UiAction::RevealRecording(path) => reveal_file_in_explorer(&path),
                 UiAction::DeleteRecording(path) => {
-                    if std::fs::remove_file(&path).is_ok() {
-                        renderer.refresh_recordings_if_needed(record_dir, true);
-                        renderer.show_toast("Deleted recording");
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            renderer.refresh_recordings_if_needed(record_dir, true);
+                            renderer.show_toast("Deleted recording");
+                        }
+                        Err(e) => renderer.show_toast(format!("Could not delete: {}", e)),
                     }
                 }
-                UiAction::PrevRecordingsPage => {
-                    renderer.recordings_page = renderer.recordings_page.saturating_sub(1);
-                }
-                UiAction::NextRecordingsPage => {
-                    renderer.recordings_page = renderer.recordings_page.saturating_add(1);
+                UiAction::PrevRecordingsPage(page) | UiAction::NextRecordingsPage(page) => {
+                    renderer.recordings_page = page;
                 }
                 UiAction::CycleFps => {
                     settings.cycle_fps();
@@ -1080,7 +1147,9 @@ fn run_playback_loop(
                     }
                 }
                 UiAction::ResetDefaultSettings => {
+                    let light = settings.light_decode;
                     *settings = AppSettings::default();
+                    settings.set_light_decode(light);
                     settings.save(record_dir);
                     renderer.set_always_on_top(false);
                     renderer.show_toast("Settings restored to defaults");
@@ -1098,6 +1167,17 @@ fn run_playback_loop(
         if is_recording && rec_elapsed_secs != last_rec_elapsed_secs {
             last_rec_elapsed_secs = rec_elapsed_secs;
             ui_dirty = true;
+        }
+
+        let idle = last_frame.elapsed().as_secs();
+        // Framed Android streams send heartbeats and time out on their own; a still screen is not a stall.
+        let idle = if idle >= 5 && !heartbeats { idle } else { 0 };
+        if idle != stall_secs {
+            stall_secs = idle;
+            ui_dirty = true;
+        }
+        if renderer.active_tab == NavTab::Recordings {
+            renderer.refresh_recordings_if_needed(record_dir, false);
         }
 
         if last_second.elapsed() >= Duration::from_secs(1) {
@@ -1163,6 +1243,8 @@ fn run_playback_loop(
                         status_toast: toast_msg.as_deref(),
                         thumbnails: None,
                         recordings_page: renderer.recordings_page,
+                        stall_secs,
+                        pending_delete: None,
                     };
                     renderer.render_dashboard(&view_state);
                     last_idle_render = Instant::now();
@@ -1204,9 +1286,29 @@ fn run_playback_loop(
                 if is_recording {
                     let _ = record_tx.try_send(RecorderCommand::Packet(Arc::clone(&packet)));
                 }
-                if let Ok(true) = decoder.decode_packet(&packet) {
-                    fps_counter += 1;
-                    decoded_any_frame = true;
+                match decoder.decode_packet(&packet) {
+                    Ok(got_frame) => {
+                        decode_errors = 0;
+                        if got_frame {
+                            fps_counter += 1;
+                            decoded_any_frame = true;
+                            last_frame = Instant::now();
+                        }
+                    }
+                    Err(e) => {
+                        decode_errors += 1;
+                        if decode_errors >= MAX_DECODE_ERRORS {
+                            eprintln!("[Mobile Mirror] Decoder stuck ({}), restarting it", e);
+                            decode_errors = 0;
+                            control_writer.request_keyframe();
+                            if let Ok(mut fresh) = HwDecoder::new(settings.hw_backend.cli_value()) {
+                                if let Some(ref cfg) = cached_config_packet {
+                                    let _ = fresh.decode_packet(cfg);
+                                }
+                                decoder = fresh;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1268,6 +1370,8 @@ fn run_playback_loop(
                 status_toast: toast_msg.as_deref(),
                 thumbnails: None,
                 recordings_page: renderer.recordings_page,
+                stall_secs,
+                pending_delete: None,
             };
             renderer.render_dashboard(&view_state);
             last_idle_render = Instant::now();

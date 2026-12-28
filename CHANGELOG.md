@@ -4,6 +4,17 @@ All notable changes to Mobile Mirror. Dates come from the release tags.
 
 ## Unreleased
 
+## 1.1.2
+
+- Fixed: on macOS older than 26 the app did nothing when opened, because the bundled SDL3 and FFmpeg required macOS 26. Both are now built for macOS 11 and newer.
+- Added: a DMG for Intel Macs.
+- Fixed: the Linux packages required a very new glibc. They are now built on Ubuntu 22.04. The .deb also installs a USB rule for iPhone and a fallback font.
+- Fixed: mirroring that froze until you disconnected and reconnected. The server now sends a heartbeat, the client detects a dead stream within about 5 seconds and reconnects by itself (with a Cancel button, giving up after 15 seconds), and a stuck decoder is restarted. Display changes that only switch the layer stack, or make the display briefly unavailable, are handled.
+- Fixed: iOS USB and AirPlay sessions could hang on Stop or quit.
+- Fixed: Android audio never played through the computer speakers; queued audio is now capped so it cannot drift.
+- Changed: without NVIDIA decoding, the Auto preset uses up to 1920px at 12 Mbps (a bitrate you picked yourself is kept).
+- UI: stalled-stream notice and real FPS, toasts in the mirroring toolbar, delete confirmation, recordings paging by wheel and keys, pointer cursor, faster Recordings tab.
+- Shortcuts: `Esc` no longer quits and bare `Q` was removed; use `Ctrl+Q`/`Cmd+Q` (`Cmd+W` and `Ctrl+Cmd+F` on macOS).
 - License: Mobile Mirror is now licensed under GPL-3.0-or-later, because the desktop client includes rust-airplay (GPL-3.0-or-later). Version 1.1.1 was published under the MIT License, and that text is kept in LICENSES/MIT.txt.
 
 - Documentation: README rewrite with architecture, quickstart, and CLI reference; dashboard screenshot and demo video.

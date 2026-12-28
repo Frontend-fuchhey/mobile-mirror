@@ -602,13 +602,16 @@ impl SharedQueue {
         self.cv.notify_all();
     }
 
-    fn pop_blocking(&self) -> io::Result<Option<NalPacket>> {
+    fn pop_blocking(&self, stop: &AtomicBool) -> io::Result<Option<NalPacket>> {
         let mut q = self
             .queue
             .lock()
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "iOS USB packet queue poisoned"))?;
 
         loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             if let Some(pkt) = q.pop_front() {
                 return Ok(Some(pkt));
             }
@@ -620,9 +623,13 @@ impl SharedQueue {
                 }
                 return Ok(None);
             }
-            q = self.cv.wait(q).map_err(|_| {
-                io::Error::new(io::ErrorKind::Other, "iOS USB packet queue poisoned")
-            })?;
+            q = self
+                .cv
+                .wait_timeout(q, Duration::from_millis(100))
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::Other, "iOS USB packet queue poisoned")
+                })?
+                .0;
         }
     }
 }
@@ -677,7 +684,7 @@ impl IosUsbSession {
                 framed: true,
             },
             device_name,
-            control: ControlWriter::new(None),
+            control: ControlWriter::with_stop_flag(Arc::clone(&shutdown_flag)),
             shared,
             shutdown_flag,
             worker: Some(worker),
@@ -691,7 +698,7 @@ impl PacketSource for IosUsbSession {
     }
 
     fn read_packet(&mut self) -> io::Result<Option<NalPacket>> {
-        self.shared.pop_blocking()
+        self.shared.pop_blocking(&self.shutdown_flag)
     }
 
     fn control_writer(&self) -> ControlWriter {

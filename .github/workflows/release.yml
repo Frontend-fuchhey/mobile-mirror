@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+    branches:
+      - fix/cross-platform-and-stalls # temporary: test builds, never publishes
   workflow_dispatch:
     inputs:
       version:
@@ -27,6 +29,9 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             VER="${{ inputs.version }}"
             VER="${VER#v}"
+            TAG="v${VER}"
+          elif [ "${{ github.ref_type }}" = "branch" ]; then
+            VER="0.0.0"
             TAG="v${VER}"
           else
             TAG="${{ github.ref_name }}"
@@ -152,10 +157,17 @@ jobs:
         with:
           workspaces: client
 
-      - name: Install SDL3, FFmpeg, ADB, and dylibbundler via Homebrew
+      - name: Cache SDL3 and FFmpeg for macOS 11+
+        uses: actions/cache@v4
+        with:
+          path: dist/macos-deps
+          key: macos-deps-${{ runner.arch }}-${{ hashFiles('scripts/build_macos_deps.sh') }}
+
+      - name: Install build tools and ADB via Homebrew
         run: |
           brew update
-          brew install sdl3 ffmpeg dylibbundler
+          command -v nasm >/dev/null || [ "$(uname -m)" = "arm64" ] || brew install nasm
+          command -v cmake >/dev/null || brew install cmake
           brew install --cask android-platform-tools || true
 
       - name: Build release client binary
@@ -192,10 +204,17 @@ jobs:
         with:
           workspaces: client
 
-      - name: Install SDL3, FFmpeg, ADB, and dylibbundler via Homebrew
+      - name: Cache SDL3 and FFmpeg for macOS 11+
+        uses: actions/cache@v4
+        with:
+          path: dist/macos-deps
+          key: macos-deps-${{ runner.arch }}-${{ hashFiles('scripts/build_macos_deps.sh') }}
+
+      - name: Install build tools and ADB via Homebrew
         run: |
           brew update
-          brew install sdl3 ffmpeg dylibbundler
+          command -v nasm >/dev/null || [ "$(uname -m)" = "arm64" ] || brew install nasm
+          command -v cmake >/dev/null || brew install cmake
           brew install --cask android-platform-tools || true
 
       - name: Build release client binary
@@ -214,7 +233,16 @@ jobs:
   build-linux:
     needs: [meta, build-server]
     runs-on: ubuntu-24.04
+    # Build on the oldest supported glibc (2.35): Ubuntu 22.04, Debian 12, Mint 21 and newer
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
+      - name: Install base tools missing from the container
+        run: |
+          apt-get update
+          apt-get install -y sudo git curl ca-certificates
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -344,10 +372,14 @@ jobs:
           Section: video
           Priority: optional
           Architecture: amd64
-          Depends: libc6, ffmpeg, adb
+          Depends: libc6 (>= 2.35), ffmpeg, adb, fonts-dejavu-core
           Maintainer: Mobile Mirror Contributors <https://github.com/Frontend-fuchhey/mobile-mirror>
           Description: Ultra-low-latency Android & iOS screen mirroring and MP4 recorder
           EOF
+
+          # Let the logged-in user open an iPhone over USB without root
+          mkdir -p "$DEB_ROOT/usr/lib/udev/rules.d"
+          echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", TAG+="uaccess"' > "$DEB_ROOT/usr/lib/udev/rules.d/70-mobile-mirror.rules"
 
           dpkg-deb --build --root-owner-group "$DEB_ROOT" dist/MobileMirror-Linux-amd64.deb
 
@@ -443,6 +475,8 @@ jobs:
 
       - name: Submit updated manifest to Microsoft winget-pkgs
         if: env.WINGET_TOKEN != ''
+        # A winget rejection must not stop the Intel DMG from being attached
+        continue-on-error: true
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         uses: vedantmgoyal9/winget-releaser@main

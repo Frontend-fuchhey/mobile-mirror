@@ -1,18 +1,29 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Bidirectional control channel back to the Android server (e.g. toggling phone microphone).
 #[derive(Clone)]
 pub struct ControlWriter {
     stream: Arc<Mutex<Option<TcpStream>>>,
+    /// Set by `shutdown()` so sources without a socket (iOS USB / AirPlay) stop blocking.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl ControlWriter {
     pub fn new(stream: Option<TcpStream>) -> Self {
         Self {
             stream: Arc::new(Mutex::new(stream)),
+            stop: None,
+        }
+    }
+
+    pub fn with_stop_flag(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop: Some(stop),
+            ..Self::new(None)
         }
     }
 
@@ -48,6 +59,9 @@ impl ControlWriter {
     }
 
     pub fn shutdown(&self) {
+        if let Some(ref stop) = self.stop {
+            stop.store(true, Ordering::SeqCst);
+        }
         if let Ok(guard) = self.stream.lock() {
             if let Some(ref s) = *guard {
                 let _ = s.shutdown(std::net::Shutdown::Both);
@@ -60,7 +74,14 @@ pub const CODEC_ID_H264: u32 = 0x6832_3634; // "h264"
 pub const PACKET_FLAG_CONFIG: u64 = 1 << 63;
 pub const PACKET_FLAG_KEY_FRAME: u64 = 1 << 62;
 pub const PACKET_FLAG_AUDIO: u64 = 1 << 61;
-pub const PTS_MASK: u64 = !(PACKET_FLAG_CONFIG | PACKET_FLAG_KEY_FRAME | PACKET_FLAG_AUDIO);
+pub const PACKET_FLAG_HEARTBEAT: u64 = 1 << 60;
+pub const PTS_MASK: u64 =
+    !(PACKET_FLAG_CONFIG | PACKET_FLAG_KEY_FRAME | PACKET_FLAG_AUDIO | PACKET_FLAG_HEARTBEAT);
+
+/// The server sends video or a heartbeat at least every second, so this long without bytes is a dead link.
+const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// AAC packets (~47/s) without any video or heartbeat before the video path counts as dead (~5s).
+const MAX_AUDIO_WITHOUT_VIDEO: u32 = 250;
 
 /// Initial stream geometry negotiated during handshake.
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +171,7 @@ pub struct StreamReader<R: Read> {
     raw_buffer: Vec<u8>,
     synthetic_pts_us: u64,
     control_stream: Option<TcpStream>,
+    audio_without_video: u32,
 }
 
 impl StreamReader<TcpStream> {
@@ -185,8 +207,9 @@ impl StreamReader<TcpStream> {
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(3000)));
         let control_clone = stream.try_clone().ok();
         let mut reader = Self::new(stream)?;
-        // Clear read timeout so the live stream never disconnects on idle frames
-        let _ = reader.reader.set_read_timeout(None);
+        // Framed streams carry heartbeats; raw Annex-B has none, so it must never time out.
+        let timeout = reader.header.framed.then_some(STALL_TIMEOUT);
+        let _ = reader.reader.set_read_timeout(timeout);
         reader.control_stream = control_clone;
         Ok(reader)
     }
@@ -222,6 +245,7 @@ impl<R: Read> StreamReader<R> {
                 raw_buffer: Vec::new(),
                 synthetic_pts_us: 0,
                 control_stream: None,
+                audio_without_video: 0,
             })
         } else {
             // Raw Annex-B stream mode: seed the internal buffer with the first 4 bytes
@@ -238,6 +262,7 @@ impl<R: Read> StreamReader<R> {
                 raw_buffer,
                 synthetic_pts_us: 0,
                 control_stream: None,
+                audio_without_video: 0,
             })
         }
     }
@@ -257,44 +282,63 @@ impl<R: Read> StreamReader<R> {
     }
 
     fn read_framed_packet(&mut self) -> io::Result<Option<Arc<NalPacket>>> {
-        let mut meta = [0u8; 12];
-        match read_exact_or_eof(&mut self.reader, &mut meta)? {
-            false => return Ok(None),
-            true => {}
+        loop {
+            let mut meta = [0u8; 12];
+            if !read_exact_or_eof(&mut self.reader, &mut meta)? {
+                return Ok(None);
+            }
+
+            let pts_and_flags = u64::from_be_bytes([
+                meta[0], meta[1], meta[2], meta[3], meta[4], meta[5], meta[6], meta[7],
+            ]);
+            let size = u32::from_be_bytes([meta[8], meta[9], meta[10], meta[11]]) as usize;
+
+            if size == 0 || size > 64 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid NAL packet size: {} bytes", size),
+                ));
+            }
+
+            let mut buf = vec![0u8; size];
+            read_exact_resilient(&mut self.reader, &mut buf)?;
+
+            if (pts_and_flags & PACKET_FLAG_HEARTBEAT) != 0 {
+                self.audio_without_video = 0;
+                continue;
+            }
+
+            let is_config = (pts_and_flags & PACKET_FLAG_CONFIG) != 0;
+            let is_keyframe = (pts_and_flags & PACKET_FLAG_KEY_FRAME) != 0;
+            let is_audio = (pts_and_flags & PACKET_FLAG_AUDIO) != 0;
+            // Only AAC counts (PCM doubles the rate and isn't keyframe-flagged).
+            if !is_audio {
+                self.audio_without_video = 0;
+            } else if is_keyframe {
+                self.audio_without_video += 1;
+                if self.audio_without_video >= MAX_AUDIO_WITHOUT_VIDEO {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Video stalled while audio kept arriving",
+                    ));
+                }
+            }
+
+            let pts_us = if is_config {
+                0
+            } else {
+                pts_and_flags & PTS_MASK
+            };
+
+            return Ok(Some(Arc::new(NalPacket {
+                pts_us,
+                is_config,
+                is_keyframe,
+                is_audio,
+                payload: Arc::from(buf),
+                received_at: Instant::now(),
+            })));
         }
-
-        let pts_and_flags = u64::from_be_bytes([
-            meta[0], meta[1], meta[2], meta[3], meta[4], meta[5], meta[6], meta[7],
-        ]);
-        let size = u32::from_be_bytes([meta[8], meta[9], meta[10], meta[11]]) as usize;
-
-        if size == 0 || size > 64 * 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Invalid NAL packet size: {} bytes", size),
-            ));
-        }
-
-        let mut buf = vec![0u8; size];
-        read_exact_resilient(&mut self.reader, &mut buf)?;
-
-        let is_config = (pts_and_flags & PACKET_FLAG_CONFIG) != 0;
-        let is_keyframe = (pts_and_flags & PACKET_FLAG_KEY_FRAME) != 0;
-        let is_audio = (pts_and_flags & PACKET_FLAG_AUDIO) != 0;
-        let pts_us = if is_config {
-            0
-        } else {
-            pts_and_flags & PTS_MASK
-        };
-
-        Ok(Some(Arc::new(NalPacket {
-            pts_us,
-            is_config,
-            is_keyframe,
-            is_audio,
-            payload: Arc::from(buf),
-            received_at: Instant::now(),
-        })))
     }
 
     fn read_raw_annexb_packet(&mut self) -> io::Result<Option<Arc<NalPacket>>> {
@@ -344,7 +388,6 @@ impl<R: Read> StreamReader<R> {
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
     let mut read = 0;
-    let mut transient_retries = 0u32;
     while read < buf.len() {
         match reader.read(&mut buf[read..]) {
             Ok(0) => {
@@ -356,21 +399,8 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool
                     "Unexpected EOF in packet header",
                 ));
             }
-            Ok(n) => {
-                read += n;
-                transient_retries = 0;
-            }
+            Ok(n) => read += n,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(ref e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) && transient_retries < 16 =>
-            {
-                transient_retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            }
             Err(e) => return Err(e),
         }
     }
@@ -379,7 +409,6 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool
 
 fn read_exact_resilient<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
     let mut read = 0;
-    let mut transient_retries = 0u32;
     while read < buf.len() {
         match reader.read(&mut buf[read..]) {
             Ok(0) => {
@@ -388,21 +417,8 @@ fn read_exact_resilient<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<(
                     "Unexpected EOF in packet payload",
                 ));
             }
-            Ok(n) => {
-                read += n;
-                transient_retries = 0;
-            }
+            Ok(n) => read += n,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(ref e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) && transient_retries < 16 =>
-            {
-                transient_retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                continue;
-            }
             Err(e) => return Err(e),
         }
     }
@@ -591,6 +607,37 @@ mod tests {
         assert_eq!(&*pkt2.payload, idr_nal);
 
         assert!(reader.next_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_heartbeat_skipped_and_timeout_is_an_error() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&CODEC_ID_H264.to_be_bytes());
+        wire.extend_from_slice(&720u32.to_be_bytes());
+        wire.extend_from_slice(&1280u32.to_be_bytes());
+        wire.extend_from_slice(&PACKET_FLAG_HEARTBEAT.to_be_bytes());
+        wire.extend_from_slice(&1u32.to_be_bytes());
+        wire.push(0);
+        let idr = b"\x00\x00\x00\x01\x65\x88";
+        wire.extend_from_slice(&(PACKET_FLAG_KEY_FRAME | 7).to_be_bytes());
+        wire.extend_from_slice(&(idr.len() as u32).to_be_bytes());
+        wire.extend_from_slice(idr);
+
+        struct ThenTimeout(Cursor<Vec<u8>>);
+        impl Read for ThenTimeout {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(buf)? {
+                    0 => Err(io::ErrorKind::TimedOut.into()),
+                    n => Ok(n),
+                }
+            }
+        }
+
+        let mut reader = StreamReader::new(ThenTimeout(Cursor::new(wire))).unwrap();
+        let pkt = reader.next_packet().unwrap().unwrap();
+        assert_eq!(pkt.pts_us, 7);
+        assert_eq!(&*pkt.payload, idr);
+        assert_eq!(reader.next_packet().unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

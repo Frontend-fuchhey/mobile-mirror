@@ -27,6 +27,9 @@ import java.nio.channels.SocketChannel;
  *      - u32 packet_size:     payload length in bytes
  *      - u8[packet_size]:     raw H.264 Annex-B NAL unit(s)
  *
+ *      A heartbeat (bit 60 set, 1 dummy byte) is sent after 1s without video, so the client
+ *      can use a read timeout to detect a stalled link.
+ *
  * When framed=false (--raw), only raw Annex-B NAL units are written directly.
  */
 public final class NalStreamer implements Closeable {
@@ -34,12 +37,16 @@ public final class NalStreamer implements Closeable {
     public static final long PACKET_FLAG_CONFIG = 1L << 63;
     public static final long PACKET_FLAG_KEY_FRAME = 1L << 62;
     public static final long PACKET_FLAG_AUDIO = 1L << 61;
-    public static final long PTS_MASK = ~(PACKET_FLAG_CONFIG | PACKET_FLAG_KEY_FRAME | PACKET_FLAG_AUDIO);
+    public static final long PACKET_FLAG_HEARTBEAT = 1L << 60;
+    public static final long PTS_MASK = ~(PACKET_FLAG_CONFIG | PACKET_FLAG_KEY_FRAME | PACKET_FLAG_AUDIO
+            | PACKET_FLAG_HEARTBEAT);
+    private static final long HEARTBEAT_IDLE_NS = 1_000_000_000L;
 
     private final SocketChannel channel;
     private final boolean sendHeader;
     private final ByteBuffer headerBuffer;
     private final ByteBuffer[] gatherBuffers;
+    private long lastVideoWriteNs = System.nanoTime();
 
     public NalStreamer(SocketChannel channel, boolean sendHeader) {
         this.channel = channel;
@@ -93,6 +100,20 @@ public final class NalStreamer implements Closeable {
         headerBuffer.flip();
 
         writeFrameLocked(codecBuffer);
+        lastVideoWriteNs = System.nanoTime();
+    }
+
+    /** Sends a heartbeat if no video has been written for 1s. Audio deliberately does not count. */
+    public synchronized void writeHeartbeat() throws IOException {
+        if (!sendHeader || System.nanoTime() - lastVideoWriteNs < HEARTBEAT_IDLE_NS) {
+            return;
+        }
+        headerBuffer.clear();
+        headerBuffer.putLong(PACKET_FLAG_HEARTBEAT);
+        headerBuffer.putInt(1);
+        headerBuffer.flip();
+        writeFrameLocked(ByteBuffer.allocate(1));
+        lastVideoWriteNs = System.nanoTime();
     }
 
     /**
