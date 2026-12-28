@@ -1431,16 +1431,35 @@ fn chrono_timestamp() -> String {
     }
     #[cfg(not(windows))]
     {
-        use std::time::SystemTime;
-        let dur = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = dur.as_secs();
-        let s = secs % 60;
-        let m = (secs / 60) % 60;
-        let h = (secs / 3600) % 24;
-        let days = secs / 86400;
-        format!("D{:05}_{:02}-{:02}-{:02}", days, h, m, s)
+        // Leading fields of the C `struct tm` (64-bit Linux and macOS); the tail covers gmtoff/zone.
+        #[repr(C)]
+        struct Tm {
+            sec: i32,
+            min: i32,
+            hour: i32,
+            mday: i32,
+            mon: i32,
+            year: i32,
+            rest: [i64; 8],
+        }
+        extern "C" {
+            fn time(out: *mut i64) -> i64;
+            fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+        }
+        let mut t: Tm = unsafe { std::mem::zeroed() };
+        unsafe {
+            let now = time(std::ptr::null_mut());
+            localtime_r(&now, &mut t);
+        }
+        format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            t.year + 1900,
+            t.mon + 1,
+            t.mday,
+            t.hour,
+            t.min,
+            t.sec
+        )
     }
 }
 

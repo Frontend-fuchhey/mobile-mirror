@@ -63,7 +63,19 @@ impl HwDecoder {
             let mut backend_name = String::new();
 
             // 1. Try dedicated NVIDIA NVDEC (`h264_cuvid`) when requested or in `auto` mode.
-            if !force_software && matches!(pref.as_str(), "" | "auto" | "nvdec" | "cuda") {
+            // Probe the driver first: FFmpeg 4.4 (Ubuntu 22.04) segfaults when cuvid fails to open.
+            let mut probe: *mut AVBufferRef = ptr::null_mut();
+            if !force_software
+                && matches!(pref.as_str(), "" | "auto" | "nvdec" | "cuda")
+                && (api.av_hwdevice_ctx_create)(
+                    &mut probe,
+                    AV_HWDEVICE_TYPE_CUDA,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                ) == 0
+            {
+                (api.av_buffer_unref)(&mut probe);
                 let cuvid_name = CString::new("h264_cuvid").unwrap();
                 let cuvid_codec = (api.avcodec_find_decoder_by_name)(cuvid_name.as_ptr());
                 if !cuvid_codec.is_null() {

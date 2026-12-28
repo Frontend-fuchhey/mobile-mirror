@@ -4,6 +4,11 @@ All notable changes to Mobile Mirror. Dates come from the release tags.
 
 ## Unreleased
 
+## 1.1.3
+
+- Fixed: crash on startup on Ubuntu 22.04 (FFmpeg 4.4) without an NVIDIA driver.
+- Fixed: recordings on macOS and Linux are named with the date and time.
+
 ## 1.1.2
 
 - Fixed: on macOS older than 26 the app did nothing when opened, because the bundled SDL3 and FFmpeg required macOS 26. Both are now built for macOS 11 and newer.
