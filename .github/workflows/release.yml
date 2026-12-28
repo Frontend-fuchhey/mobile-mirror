@@ -235,6 +235,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Build on the oldest supported glibc (2.35): Ubuntu 22.04, Debian 12, Mint 21 and newer
     container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
