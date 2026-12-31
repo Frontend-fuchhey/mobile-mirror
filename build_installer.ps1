@@ -10,7 +10,7 @@
     .\build_installer.ps1 -Version "1.1.0" -PfxPath ".\cert.pfx" -PfxPassword "secret"
 #>
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.1.3",
     [switch]$SkipRustBuild,
     [switch]$RebuildServer,
     [string]$AdbDir = "",
@@ -51,7 +51,9 @@ if ($RcExe -and (Test-Path $RcFile)) {
     Write-Host "[0/6] Compiling Windows resource metadata & manifest (app_icon.rc)..." -ForegroundColor Yellow
     Push-Location (Join-Path $RepoRoot "client\assets")
     try {
-        & $RcExe /nologo /fo $ResFile $RcFile
+        $VerNum = (($Version -split "-")[0] -replace "\.", ",") + ",0"
+        & $RcExe /nologo /d "VER_NUM=$VerNum" /d "VER_STR=\`"$Version\`"" /fo $ResFile $RcFile
+        if ($LASTEXITCODE -ne 0) { throw "rc.exe failed to compile app_icon.rc" }
     } finally {
         Pop-Location
     }

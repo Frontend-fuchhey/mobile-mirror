@@ -4,6 +4,8 @@ All notable changes to Mobile Mirror. Dates come from the release tags.
 
 ## Unreleased
 
+- Fixed: the Windows app reported version 1.1.0 and the MIT License in its file properties.
+
 ## 1.1.3
 
 - Fixed: crash on startup on Ubuntu 22.04 (FFmpeg 4.4) without an NVIDIA driver.

@@ -1,9 +1,15 @@
 1 ICON "app_icon.ico"
 1 24 "app.manifest"
 
+// build_installer.ps1 passes the release version with /d
+#ifndef VER_NUM
+#define VER_NUM 1,1,3,0
+#define VER_STR "1.1.3"
+#endif
+
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION VER_NUM
+PRODUCTVERSION VER_NUM
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -16,12 +22,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Mobile Mirror\0"
             VALUE "FileDescription", "Mobile Mirror Desktop Client\0"
-            VALUE "FileVersion", "1.1.0.0\0"
+            VALUE "FileVersion", VER_STR
             VALUE "InternalName", "mobile-mirror-client.exe\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 Mobile Mirror Contributors (MIT License)\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Mobile Mirror Contributors (GPL-3.0-or-later)\0"
             VALUE "OriginalFilename", "Mobile Mirror.exe\0"
             VALUE "ProductName", "Mobile Mirror\0"
-            VALUE "ProductVersion", "1.1.0.0\0"
+            VALUE "ProductVersion", VER_STR
         END
     END
     BLOCK "VarFileInfo"

@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 
 PackageIdentifier: Frontend-fuchhey.MobileMirror
 PackageVersion: 1.1.0
@@ -6,9 +6,10 @@ PackageLocale: en-US
 Publisher: Mobile Mirror
 PublisherUrl: https://github.com/Frontend-fuchhey/mobile-mirror
 PublisherSupportUrl: https://github.com/Frontend-fuchhey/mobile-mirror/issues
+PrivacyUrl: https://github.com/Frontend-fuchhey/mobile-mirror/blob/main/PRIVACY.md
 PackageName: Mobile Mirror
 PackageUrl: https://mobile-mirror.vercel.app
-License: MIT
+License: GPL-3.0-or-later
 LicenseUrl: https://github.com/Frontend-fuchhey/mobile-mirror/blob/main/LICENSE
 ShortDescription: Free, open-source Android and iOS screen mirroring and local MP4 recording desktop app.
 Description: >-
@@ -24,4 +25,4 @@ Tags:
   - mp4-recorder
 ReleaseNotesUrl: https://github.com/Frontend-fuchhey/mobile-mirror/releases/tag/v1.1.0
 ManifestType: defaultLocale
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0

@@ -2,7 +2,7 @@
 ; Compiles dist\stage\* into a single portable installer: dist\MobileMirror-Setup.exe
 
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.1.3"
 #endif
 
 #ifndef StageDir
